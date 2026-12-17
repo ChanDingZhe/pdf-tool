@@ -30,7 +30,7 @@ jobs:
             echo "::error::KEYSTORE_BASE64 secret is missing"
             exit 1
           fi
-          echo "$KEYSTORE_BASE64" | base64 -d > "${{ github.workspace }}/toolbox-release.keystore"
+          echo "$KEYSTORE_BASE64" | base64 -d > "${{ github.workspace }}/pdf-release.keystore"
 
       - name: Install & Build Android Project
         env:
@@ -129,7 +129,6 @@ jobs:
                       startActivityForResult(intent, REQ_PICK_DIR);
                   }
 
-                  // 支持 SAF treeUri 或默认 Documents
                   @JavascriptInterface
                   public String writeFileToTree(String treeUriStr, String fileName, String mimeType, String base64Data) {
                       try {
@@ -159,7 +158,6 @@ jobs:
                       } catch (Exception e) { return "ERR:" + e.getMessage(); }
                   }
 
-                  // 打开 PDF（用系统默认阅读器）
                   @JavascriptInterface
                   public void openPdf(String filePath, String treeUriStr) {
                       try {
@@ -172,7 +170,6 @@ jobs:
                       } catch (Exception e) { e.printStackTrace(); }
                   }
 
-                  // 分享 PDF
                   @JavascriptInterface
                   public void sharePdf(String filePath, String treeUriStr) {
                       try {
@@ -186,7 +183,6 @@ jobs:
                       } catch (Exception e) { e.printStackTrace(); }
                   }
 
-                  // 定位到文件夹位置（用系统文件管理器）
                   @JavascriptInterface
                   public void openFolder(String filePath, String treeUriStr) {
                       try {
@@ -199,7 +195,6 @@ jobs:
                           try {
                               getApplicationContext().startActivity(intent);
                           } catch (Exception e) {
-                              // 降级：打开系统文件管理器根目录
                               Intent fallback = new Intent(Intent.ACTION_OPEN_DOCUMENT);
                               fallback.setType("application/pdf");
                               fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
@@ -208,12 +203,10 @@ jobs:
                       } catch (Exception e) { e.printStackTrace(); }
                   }
 
-                  // 把 filePath 转成 content:// URI（需要 FileProvider）
                   private Uri getFileUriForPath(String filePath) {
                       try {
                           File f = new File(filePath);
                           if (!f.exists()) return null;
-                          // 如果路径在 /storage/emulated/0/ 下，直接用 FileProvider
                           return FileProvider.getUriForFile(MainActivity.this,
                               getPackageName() + ".fileprovider", f);
                       } catch (Exception e) {
@@ -227,7 +220,7 @@ jobs:
           open(main_act, "w").write(java_code)
           EOF
 
-          # 1b. 注册 FileProvider（否则 openPdf/sharePdf 会崩）
+          # 注册 FileProvider
           python3 - << 'EOF'
           manifest_path = "android/app/src/main/AndroidManifest.xml"
           s = open(manifest_path).read()
@@ -247,7 +240,6 @@ jobs:
               open(manifest_path, "w").write(s)
           EOF
 
-          # 1c. 创建 file_paths.xml
           mkdir -p android/app/src/main/res/xml
           cat > android/app/src/main/res/xml/file_paths.xml << 'XML_EOF'
           <?xml version="1.0" encoding="utf-8"?>
@@ -259,7 +251,7 @@ jobs:
           </paths>
           XML_EOF
 
-          # 2. 签名 + 日期版本号
+          # 签名 + 日期版本号
           python3 - << 'EOF'
           import os, datetime
           gradle_path = "android/app/build.gradle"
@@ -273,9 +265,9 @@ jobs:
           signing_cfg = f"""
               signingConfigs {{
                   release {{
-                      storeFile file(System.getenv("GITHUB_WORKSPACE") + "/toolbox-release.keystore")
+                      storeFile file(System.getenv("GITHUB_WORKSPACE") + "/pdf-release.keystore")
                       storePassword "{store_pass}"
-                      keyAlias "toolbox"
+                      keyAlias "pdfkey"
                       keyPassword "{key_pass}"
                   }}
               }}
@@ -287,7 +279,6 @@ jobs:
           echo "dependencies { implementation 'androidx.documentfile:documentfile:1.0.1' }" >> android/app/build.gradle
           echo "dependencies { implementation 'androidx.core:core:1.12.0' }" >> android/app/build.gradle
 
-          # 3. 图标
           if [ -f "resources/icon.png" ]; then
             for dir in mipmap-mdpi mipmap-hdpi mipmap-xhdpi mipmap-xxhdpi mipmap-xxxhdpi; do
               if [ -d "android/app/src/main/res/$dir" ]; then
