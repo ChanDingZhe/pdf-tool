@@ -30,7 +30,9 @@ jobs:
             echo "::error::KEYSTORE_BASE64 secret is missing"
             exit 1
           fi
-          echo "$KEYSTORE_BASE64" | base64 -d > "${{ github.workspace }}/pdf-release.keystore"
+          echo "$KEYSTORE_BASE64" | tr -d '\n\r ' | base64 -d > "${{ github.workspace }}/pdf-release.keystore"
+          ls -la "${{ github.workspace }}/pdf-release.keystore"
+          keytool -list -keystore "${{ github.workspace }}/pdf-release.keystore" -storepass "${{ secrets.KEYSTORE_STORE_PASS }}" | head -5 || true
 
       - name: Install & Build Android Project
         env:
@@ -48,7 +50,7 @@ jobs:
           npx cap add android
           npx cap sync
 
-          # 1. Manifest + MainActivity
+          # 1. Manifest 权限
           python3 - << 'EOF'
           manifest_path = "android/app/src/main/AndroidManifest.xml"
           s = open(manifest_path).read()
@@ -58,8 +60,13 @@ jobs:
               <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />
               <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" />
           """
-          open(manifest_path, "w").write(s.replace("</manifest>", perms + "\n</manifest>"))
+          if "MANAGE_EXTERNAL_STORAGE" not in s:
+              s = s.replace("</manifest>", perms + "\n</manifest>")
+          open(manifest_path, "w").write(s)
+          EOF
 
+          # 2. 注入 MainActivity.java（不用 FileProvider，全部走 File 直接路径）
+          python3 - << 'EOF'
           main_act = "android/app/src/main/java/com/yozor/pdf/MainActivity.java"
           java_code = '''package com.yozor.pdf;
 
@@ -71,7 +78,6 @@ jobs:
           import android.util.Base64;
           import android.webkit.JavascriptInterface;
           import android.webkit.WebView;
-          import androidx.core.content.FileProvider;
           import androidx.documentfile.provider.DocumentFile;
           import com.getcapacitor.BridgeActivity;
           import java.io.File;
@@ -161,24 +167,31 @@ jobs:
                   @JavascriptInterface
                   public void openPdf(String filePath, String treeUriStr) {
                       try {
-                          Uri fileUri = getFileUriForPath(filePath);
-                          if (fileUri == null) { return; }
+                          File f = new File(filePath);
+                          if (!f.exists()) return;
                           Intent intent = new Intent(Intent.ACTION_VIEW);
-                          intent.setDataAndType(fileUri, "application/pdf");
-                          intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                          intent.setDataAndType(Uri.fromFile(f), "application/pdf");
+                          intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                           getApplicationContext().startActivity(intent);
-                      } catch (Exception e) { e.printStackTrace(); }
+                      } catch (Exception e) {
+                          try {
+                              Intent fallback = new Intent(Intent.ACTION_VIEW);
+                              fallback.setDataAndType(Uri.parse(filePath), "application/pdf");
+                              fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                              getApplicationContext().startActivity(fallback);
+                          } catch (Exception ex) { ex.printStackTrace(); }
+                      }
                   }
 
                   @JavascriptInterface
                   public void sharePdf(String filePath, String treeUriStr) {
                       try {
-                          Uri fileUri = getFileUriForPath(filePath);
-                          if (fileUri == null) { return; }
+                          File f = new File(filePath);
+                          if (!f.exists()) return;
                           Intent intent = new Intent(Intent.ACTION_SEND);
                           intent.setType("application/pdf");
-                          intent.putExtra(Intent.EXTRA_STREAM, fileUri);
-                          intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                          intent.putExtra(Intent.EXTRA_STREAM, Uri.fromFile(f));
+                          intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                           getApplicationContext().startActivity(Intent.createChooser(intent, "Share PDF"));
                       } catch (Exception e) { e.printStackTrace(); }
                   }
@@ -188,9 +201,8 @@ jobs:
                       try {
                           File f = new File(filePath);
                           File dir = f.getParentFile();
-                          Uri dirUri = Uri.fromFile(dir);
                           Intent intent = new Intent(Intent.ACTION_VIEW);
-                          intent.setDataAndType(dirUri, "resource/folder");
+                          intent.setDataAndType(Uri.fromFile(dir), "resource/folder");
                           intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                           try {
                               getApplicationContext().startActivity(intent);
@@ -202,66 +214,27 @@ jobs:
                           }
                       } catch (Exception e) { e.printStackTrace(); }
                   }
-
-                  private Uri getFileUriForPath(String filePath) {
-                      try {
-                          File f = new File(filePath);
-                          if (!f.exists()) return null;
-                          return FileProvider.getUriForFile(MainActivity.this,
-                              getPackageName() + ".fileprovider", f);
-                      } catch (Exception e) {
-                          e.printStackTrace();
-                          return null;
-                      }
-                  }
               }
           }
           '''
           open(main_act, "w").write(java_code)
           EOF
 
-          # 注册 FileProvider
-          python3 - << 'EOF'
-          manifest_path = "android/app/src/main/AndroidManifest.xml"
-          s = open(manifest_path).read()
-          provider = """
-              <provider
-                  android:name="androidx.core.content.FileProvider"
-                  android:authorities="${applicationId}.fileprovider"
-                  android:exported="false"
-                  android:grantUriPermissions="true">
-                  <meta-data
-                      android:name="android.support.FILE_PROVIDER_PATHS"
-                      android:resource="@xml/file_paths" />
-              </provider>
-          """
-          if "fileprovider" not in s:
-              s = s.replace("</application>", provider + "\n    </application>")
-              open(manifest_path, "w").write(s)
-          EOF
-
-          mkdir -p android/app/src/main/res/xml
-          cat > android/app/src/main/res/xml/file_paths.xml << 'XML_EOF'
-          <?xml version="1.0" encoding="utf-8"?>
-          <paths>
-              <external-path name="external" path="." />
-              <external-files-path name="external_files" path="." />
-              <files-path name="files" path="." />
-              <cache-path name="cache" path="." />
-          </paths>
-          XML_EOF
-
-          # 签名 + 日期版本号
+          # 3. 签名 + 日期版本号 + 修复 build.gradle dependencies 追加方式
           python3 - << 'EOF'
           import os, datetime
           gradle_path = "android/app/build.gradle"
           g = open(gradle_path).read()
+
           today = datetime.datetime.now()
           date_version = today.strftime("%y.%m.%d")
+
           g = g.replace("versionCode 1", f"versionCode {int(os.environ['GITHUB_RUN_NUMBER']) + 10}")
-          g = g.replace("versionName \"1.0\"", f"versionName \"{date_version}\"")
+          g = g.replace('versionName "1.0"', f'versionName "{date_version}"')
+
           store_pass = os.environ['STORE_PASS']
           key_pass = os.environ['KEY_PASS']
+
           signing_cfg = f"""
               signingConfigs {{
                   release {{
@@ -273,12 +246,16 @@ jobs:
               }}
           """
           g = g.replace("buildTypes {", signing_cfg + "\n    buildTypes {\n        debug { signingConfig signingConfigs.release }")
+
+          # 把 documentfile 依赖正确插入到 dependencies 块里
+          if "androidx.documentfile:documentfile" not in g:
+              g = g.replace("dependencies {", "dependencies {\n    implementation 'androidx.documentfile:documentfile:1.0.1'")
+
           open(gradle_path, "w").write(g)
+          print("=== build.gradle signingConfigs / dependencies 已注入 ===")
           EOF
 
-          echo "dependencies { implementation 'androidx.documentfile:documentfile:1.0.1' }" >> android/app/build.gradle
-          echo "dependencies { implementation 'androidx.core:core:1.12.0' }" >> android/app/build.gradle
-
+          # 4. 图标（可选）
           if [ -f "resources/icon.png" ]; then
             for dir in mipmap-mdpi mipmap-hdpi mipmap-xhdpi mipmap-xxhdpi mipmap-xxxhdpi; do
               if [ -d "android/app/src/main/res/$dir" ]; then
