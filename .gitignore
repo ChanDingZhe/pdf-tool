@@ -1,0 +1,14 @@
+﻿*.keystore
+*.jks
+*.p12
+node_modules/
+dist/
+build/
+android/
+.gradle/
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.bak
+*.log
